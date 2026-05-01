@@ -1,8 +1,7 @@
 import { useState } from "react";
 import "./App.css";
 import ChatPage from "./Chat";
-import SemanticSearchPage from "./SemanticSearch";
-import LoginPage from "./Login";
+import KbSearchPage from "./KbSearch";
 import KnowledgeBasesPage from "./KnowledgeBases";
 
 const TAB_KEY = "kb-tab";
@@ -18,32 +17,12 @@ function App() {
     }
     return "chat";
   });
-  const [token, setToken] = useState<string>(() => {
-    if (typeof window === "undefined") {
-      return "";
-    }
-    return window.localStorage.getItem("kb-token") || "";
-  });
   const [selectedKb, setSelectedKb] = useState<string>(() => {
     if (typeof window === "undefined") {
       return "";
     }
     return window.localStorage.getItem("kb-default") || "";
   });
-
-  const handleLoginSuccess = (newToken: string) => {
-    setToken(newToken);
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem("kb-token", newToken);
-    }
-  };
-
-  const handleLogout = () => {
-    setToken("");
-    if (typeof window !== "undefined") {
-      window.localStorage.removeItem("kb-token");
-    }
-  };
 
   const handleSelectKb = (uuid: string) => {
     const value = uuid || "";
@@ -57,9 +36,12 @@ function App() {
     }
   };
 
-  if (!token) {
-    return <LoginPage onSuccess={handleLoginSuccess} />;
-  }
+  const switchTab = (next: "chat" | "search" | "kb") => {
+    setTab(next);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(TAB_KEY, next);
+    }
+  };
 
   return (
     <div className="app-shell">
@@ -77,108 +59,37 @@ function App() {
         <div style={{ fontSize: 20, fontWeight: 600 }}>AtlasKB Studio</div>
         <div style={{ display: "flex", gap: 8 }}>
           <button
-            style={{
-              padding: "8px 18px",
-              borderRadius: 999,
-              border: "none",
-              cursor: "pointer",
-              background: tab === "chat" ? "#1d4ed8" : "#e2e8f0",
-              color: tab === "chat" ? "#fff" : "#0f172a",
-              fontSize: 14,
-              boxShadow:
-                tab === "chat"
-                  ? "0 6px 20px rgba(29,78,216,0.25)"
-                  : "0 2px 6px rgba(15,23,42,0.1)",
-            }}
-            onClick={() => {
-              setTab("chat");
-              if (typeof window !== "undefined") {
-                window.localStorage.setItem(TAB_KEY, "chat");
-              }
-            }}
+            style={tabBtnStyle(tab === "chat")}
+            onClick={() => switchTab("chat")}
           >
             Chat
           </button>
           <button
-            style={{
-              padding: "8px 18px",
-              borderRadius: 999,
-              border: "none",
-              cursor: "pointer",
-              background: tab === "search" ? "#1d4ed8" : "#e2e8f0",
-              color: tab === "search" ? "#fff" : "#0f172a",
-              fontSize: 14,
-              boxShadow:
-                tab === "search"
-                  ? "0 6px 20px rgba(29,78,216,0.25)"
-                  : "0 2px 6px rgba(15,23,42,0.1)",
-            }}
-            onClick={() => {
-              setTab("search");
-              if (typeof window !== "undefined") {
-                window.localStorage.setItem(TAB_KEY, "search");
-              }
-            }}
+            style={tabBtnStyle(tab === "search")}
+            onClick={() => switchTab("search")}
           >
-            Semantic Search
+            KB Search
           </button>
           <button
-            style={{
-              padding: "8px 18px",
-              borderRadius: 999,
-              border: "none",
-              cursor: "pointer",
-              background: tab === "kb" ? "#1d4ed8" : "#e2e8f0",
-              color: tab === "kb" ? "#fff" : "#0f172a",
-              fontSize: 14,
-              boxShadow:
-                tab === "kb"
-                  ? "0 6px 20px rgba(29,78,216,0.25)"
-                  : "0 2px 6px rgba(15,23,42,0.1)",
-            }}
-            onClick={() => {
-              setTab("kb");
-              if (typeof window !== "undefined") {
-                window.localStorage.setItem(TAB_KEY, "kb");
-              }
-            }}
+            style={tabBtnStyle(tab === "kb")}
+            onClick={() => switchTab("kb")}
           >
             AtlasKB
           </button>
         </div>
-        <button
-          style={{
-            padding: "8px 18px",
-            borderRadius: 999,
-            border: "1px solid rgba(15,23,42,0.15)",
-            background: "#fff",
-            color: "#0f172a",
-            fontSize: 14,
-            cursor: "pointer",
-          }}
-          onClick={handleLogout}
-        >
-          Log out
-        </button>
+        <div style={{ width: 90 }} />
       </header>
 
       <main className="app-main">
         {tab === "chat" ? (
           <ChatPage
-            token={token}
-            onLogout={handleLogout}
             initialKbUuid={selectedKb}
             onKbChange={handleSelectKb}
           />
         ) : tab === "search" ? (
-          <SemanticSearchPage
-            token={token}
-            initialKbUuid={selectedKb}
-            onKbChange={handleSelectKb}
-          />
+          <KbSearchPage />
         ) : (
           <KnowledgeBasesPage
-            token={token}
             selectedKbUuid={selectedKb}
             onSelectKb={handleSelectKb}
           />
@@ -187,5 +98,18 @@ function App() {
     </div>
   );
 }
+
+const tabBtnStyle = (active: boolean): React.CSSProperties => ({
+  padding: "8px 18px",
+  borderRadius: 999,
+  border: "none",
+  cursor: "pointer",
+  background: active ? "#1d4ed8" : "#e2e8f0",
+  color: active ? "#fff" : "#0f172a",
+  fontSize: 14,
+  boxShadow: active
+    ? "0 6px 20px rgba(29,78,216,0.25)"
+    : "0 2px 6px rgba(15,23,42,0.1)",
+});
 
 export default App;

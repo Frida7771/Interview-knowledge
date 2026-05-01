@@ -1,4 +1,3 @@
-from .user_basic import UserBasicDao
 from .kb import (
     KnowledgeBase,
     KnowledgeBaseCreate,

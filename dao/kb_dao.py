@@ -383,38 +383,53 @@ def search_doc_embeddings_by_vector(
 
 
 def search_docs_fulltext(
-    kb_uuid: str,
+    kb_uuids: List[str],
     query: str,
-    top_k: int = 5,
+    top_k: int = 20,
+    exclude_sources: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Perform keyword-based full-text search with highlighting.
+    Keyword-based full-text search with BM25 + highlighting, scoped to a list
+    of KBs (the caller is responsible for owner-checking each kb_uuid first).
+
+    `exclude_sources` filters out docs by their `source` field (e.g. ["qa"] to
+    keep auto-saved Q&A out of search results). Legacy docs without a source
+    field are kept regardless, matching the chat RAG retrieval semantics.
+
+    Returns hits with raw `source` field surfaced so the caller can render a
+    "QA" badge or filter post-hoc; KB name lookup is left to the service layer.
     """
+    if not kb_uuids:
+        return []
+
     client = get_es_client()
     _ensure_indices(client)
 
+    filters: List[Dict[str, Any]] = [{"terms": {"kb_uuid": list(kb_uuids)}}]
+    bool_query: Dict[str, Any] = {
+        "filter": filters,
+        "must": [
+            {
+                "multi_match": {
+                    "query": query,
+                    "fields": ["title^2", "content"],
+                    "type": "best_fields",
+                    "fuzziness": "AUTO",
+                }
+            }
+        ],
+    }
+    if exclude_sources:
+        bool_query["must_not"] = [{"terms": {"source": list(exclude_sources)}}]
+
     search_body = {
         "size": top_k,
-        "query": {
-            "bool": {
-                "filter": [{"term": {"kb_uuid": kb_uuid}}],
-                "must": [
-                    {
-                        "multi_match": {
-                            "query": query,
-                            "fields": ["title^2", "content"],
-                            "type": "best_fields",
-                            "fuzziness": "AUTO",
-                        }
-                    }
-                ],
-            }
-        },
+        "query": {"bool": bool_query},
         "highlight": {
             "pre_tags": ["<mark>"],
             "post_tags": ["</mark>"],
             "fields": {
-                "content": {"fragment_size": 120, "number_of_fragments": 2},
+                "content": {"fragment_size": 140, "number_of_fragments": 2},
                 "title": {"number_of_fragments": 0},
             },
         },
@@ -422,20 +437,26 @@ def search_docs_fulltext(
 
     res = client.search(index=KB_DOC_INDEX, body=search_body)
     hits = res.get("hits", {}).get("hits", [])
+
     results: List[Dict[str, Any]] = []
     for hit in hits:
         source = hit.get("_source", {})
         highlight = hit.get("highlight", {})
         snippet_parts = highlight.get("content") or []
-        snippet = "\n".join(snippet_parts) if snippet_parts else source.get("content", "")
+        snippet = "\n".join(snippet_parts) if snippet_parts else (source.get("content", "")[:240])
+        title_highlight = highlight.get("title")
+        title_html = title_highlight[0] if title_highlight else None
         results.append(
             {
                 "kb_uuid": source.get("kb_uuid"),
                 "doc_uuid": source.get("uuid"),
                 "title": source.get("title"),
-                "content": source.get("content"),
+                "title_html": title_html,
                 "snippet": snippet,
                 "score": hit.get("_score", 0.0),
+                "source": source.get("source"),
+                "create_at": source.get("create_at"),
+                "update_at": source.get("update_at"),
             }
         )
     return results

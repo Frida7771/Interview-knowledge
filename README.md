@@ -45,7 +45,7 @@ cd knowledge-base
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env             # set OPENAI_API_KEY, JWT_SECRET, ES URL
+cp .env.example .env             # set OPENAI_API_KEY, ELASTIC_PASSWORD, ELASTICSEARCH_URL
 
 cd deploy
 docker-compose up -d             # starts Elasticsearch + Kibana

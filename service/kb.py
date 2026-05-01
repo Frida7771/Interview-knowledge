@@ -412,55 +412,59 @@ def save_qa_to_kb(kb_uuid: str, question: str, answer: str) -> None:
     upsert_doc_embeddings(kb_uuid, doc_uuid, payload, source="qa")
 
 
-def semantic_search_service(owner_uuid: str, kb_uuid: str, query: str, top_k: int = 5) -> Optional[List[Dict[str, Any]]]:
-    """
-    do vector semantic search for the specified kb:
-    - generate embedding for the query
-    - fetch all vectors under the kb from kb_doc_embed_index
-    - calculate cosine similarity, return top_k chunks + scores
-    """
-    if not _get_owned_kb(kb_uuid, owner_uuid):
-        return None
-
-    query_vector = create_embeddings(query)
-    results: List[Dict[str, Any]] = []
-    try:
-        results = search_doc_embeddings_by_vector(kb_uuid, query_vector, top_k)
-    except Exception as exc:  # pylint: disable=broad-except
-        print(f"[WARN] ES vector search failed, falling back to local scoring: {exc}")
-        vectors = list_doc_embeddings(kb_uuid)
-        results = _score_vectors_locally(
-            vectors,
-            query_vector,
-            top_k=top_k,
-            score_threshold=0.0,
-        )
-
-    formatted: List[Dict[str, Any]] = []
-    for item in results[:top_k]:
-        formatted.append(
-            {
-                "kb_uuid": item.get("kb_uuid"),
-                "doc_uuid": item.get("doc_uuid"),
-                "chunk": item.get("chunk", ""),
-                "score": item.get("score", 0.0),
-            }
-        )
-    return formatted
-
-
-def fulltext_search_service(
+def kb_search_service(
     owner_uuid: str,
-    kb_uuid: str,
     query: str,
-    top_k: int = 5,
-) -> Optional[List[Dict[str, Any]]]:
+    *,
+    kb_uuids: Optional[List[str]] = None,
+    include_qa: bool = False,
+    top_k: int = 20,
+) -> Dict[str, Any]:
     """
-    Keyword-based full-text search with ES highlighting.
+    Cross-KB keyword (BM25) search scoped to the caller's owned KBs.
+
+    - `kb_uuids` None -> search ALL of the user's KBs.
+    - `kb_uuids` list -> search only those, after intersecting with what the
+      user actually owns (ignored entries don't error, they're just dropped).
+    - `include_qa` False (default) -> filter out auto-saved Q&A docs (source="qa")
+      so chat by-products don't drown out real uploads.
+
+    Returns:
+      {
+        "kbs": [{"uuid": ..., "name": ...}, ...],   # the user's KB list (for filter UI)
+        "results": [
+          {kb_uuid, kb_name, doc_uuid, title, title_html, snippet, score, source, ...},
+          ...
+        ]
+      }
     """
-    if not _get_owned_kb(kb_uuid, owner_uuid):
-        return None
-    return search_docs_fulltext(kb_uuid, query, top_k)
+    owned = list_kb(page=1, size=1000, owner_uuid=owner_uuid).get("list", []) or []
+    owned_index: Dict[str, str] = {kb.get("uuid"): kb.get("name") for kb in owned if kb.get("uuid")}
+
+    if kb_uuids:
+        target = [u for u in kb_uuids if u in owned_index]
+    else:
+        target = list(owned_index.keys())
+
+    response: Dict[str, Any] = {
+        "kbs": [{"uuid": uuid_, "name": name} for uuid_, name in owned_index.items()],
+        "results": [],
+    }
+    if not target or not (query or "").strip():
+        return response
+
+    exclude_sources = None if include_qa else ["qa"]
+    raw_hits = search_docs_fulltext(
+        kb_uuids=target,
+        query=query.strip(),
+        top_k=top_k,
+        exclude_sources=exclude_sources,
+    )
+
+    for hit in raw_hits:
+        hit["kb_name"] = owned_index.get(hit.get("kb_uuid"), "")
+        response["results"].append(hit)
+    return response
 
 
 def preview_chunks_service(

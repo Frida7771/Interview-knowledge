@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import axios from "axios";
 import { API_BASE } from "./config";
 
@@ -11,12 +11,11 @@ type KnowledgeBase = {
 };
 
 type Props = {
-  token: string;
   selectedKbUuid?: string | null;
   onSelectKb?: (uuid: string) => void;
 };
 
-const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
+const KnowledgeBasesPage = ({ selectedKbUuid, onSelectKb }: Props) => {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [items, setItems] = useState<KnowledgeBase[]>([]);
@@ -28,23 +27,14 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
   const [exportingKb, setExportingKb] = useState<string | null>(null);
   const [importingKb, setImportingKb] = useState<string | null>(null);
 
-  const hasToken = token.trim().length > 0;
-
-  const headers = useMemo(
-    () => ({ Authorization: `Bearer ${token.trim()}` }),
-    [token]
-  );
-
   const PAGE_SIZE = 5;
 
   const fetchList = async (targetPage = page) => {
-    if (!hasToken) return;
     setLoading(true);
     setError(null);
     try {
       const res = await axios.get(`${API_BASE}/api/v1/kb/list`, {
         params: { page: targetPage, size: PAGE_SIZE },
-        headers,
       });
       const data = res.data?.data;
       setItems(data?.list ?? []);
@@ -65,7 +55,7 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
   useEffect(() => {
     fetchList(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [headers]);
+  }, []);
 
   const handleCreate = async () => {
     if (!name.trim()) {
@@ -77,8 +67,7 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
     try {
       const res = await axios.post(
         `${API_BASE}/api/v1/kb`,
-        { name: name.trim(), description: description.trim() || undefined },
-        { headers }
+        { name: name.trim(), description: description.trim() || undefined }
       );
       setName("");
       setDescription("");
@@ -114,7 +103,7 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
     }
     setError(null);
     try {
-      await axios.delete(`${API_BASE}/api/v1/kb/${uuid}`, { headers });
+      await axios.delete(`${API_BASE}/api/v1/kb/${uuid}`);
       const isLastItemOnPage = items.length === 1;
       const targetPage = isLastItemOnPage && page > 1 ? page - 1 : page;
       setItems((prev) => prev.filter((kb) => kb.uuid !== uuid));
@@ -143,7 +132,6 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   const handleImport = (kbUuid: string) => {
-    if (!hasToken) return;
     const input = document.createElement("input");
     input.type = "file";
     input.accept = ".md,.markdown,.txt,.csv,.docx,.pptx,.pdf";
@@ -159,8 +147,7 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
         formData.append("file", file);
         const res = await axios.post(
           `${API_BASE}/api/v1/kb/${kbUuid}/import`,
-          formData,
-          { headers }
+          formData
         );
         const summary = res.data?.data;
         const success = summary?.success ?? 0;
@@ -185,12 +172,10 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
   };
 
   const handleExport = async (kbUuid: string, kbName: string) => {
-    if (!hasToken) return;
     setExportingKb(kbUuid);
     setError(null);
     try {
       const res = await axios.get(`${API_BASE}/api/v1/kb/${kbUuid}/export`, {
-        headers,
         responseType: "blob",
       });
       const blob = new Blob([res.data], { type: "application/zip" });
@@ -242,7 +227,7 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
               placeholder="e.g. Interview Prep"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              disabled={creating || !hasToken}
+              disabled={creating}
             />
             <label style={styles.label}>Description (optional)</label>
             <textarea
@@ -251,12 +236,12 @@ const KnowledgeBasesPage = ({ token, selectedKbUuid, onSelectKb }: Props) => {
               rows={3}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              disabled={creating || !hasToken}
+              disabled={creating}
             />
             <button
               style={styles.primaryBtn}
               onClick={handleCreate}
-              disabled={creating || !hasToken}
+              disabled={creating}
             >
               {creating ? "Creating..." : "Create"}
             </button>

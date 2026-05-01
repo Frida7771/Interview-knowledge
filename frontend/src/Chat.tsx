@@ -42,8 +42,6 @@ const sourceTone = (source?: string | null): string => {
 };
 
 type ChatPageProps = {
-  token: string;
-  onLogout?: () => void;
   initialKbUuid?: string | null;
   onKbChange?: (uuid: string) => void;
 };
@@ -56,7 +54,7 @@ const extractErrorMessage = (err: any): string => {
     null;
   if (detail?.msg) return String(detail.msg);
   if (detail?.message) return String(detail.message);
-  return String(err?.message || "Request failed, please verify backend service or token");
+  return String(err?.message || "Request failed, please check the backend service");
 };
 
 const isChatMissingError = (err: any): boolean => {
@@ -77,8 +75,6 @@ const isChatMissingError = (err: any): boolean => {
 };
 
 const ChatPage = ({
-  token,
-  onLogout,
   initialKbUuid,
   onKbChange,
 }: ChatPageProps) => {
@@ -106,8 +102,6 @@ const ChatPage = ({
   const chatBoxRef = useRef<HTMLDivElement | null>(null);
   const userScrollingRef = useRef(false);
 
-  const hasToken = token.trim().length > 0;
-
   useEffect(() => {
     setKbUuid(initialKbUuid || "");
   }, [initialKbUuid]);
@@ -129,13 +123,10 @@ const ChatPage = ({
   };
 
   const loadChats = async () => {
-    if (!hasToken) return;
     setChatsLoading(true);
     setChatListError(null);
     try {
-      const authHeader = { Authorization: `Bearer ${token.trim()}` };
       const res = await axios.get(`${API_BASE}/api/v1/chat/list`, {
-        headers: authHeader,
         params: { page: 1, size: 50 },
       });
       const list = res.data?.data?.list ?? [];
@@ -155,10 +146,9 @@ const ChatPage = ({
   useEffect(() => {
     loadChats();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
+  }, []);
 
   const handleRenameChat = async (uuid: string, currentTitle: string) => {
-    if (!hasToken) return;
     const draft = window.prompt("Rename chat", currentTitle || "");
     if (draft === null) {
       return;
@@ -169,11 +159,9 @@ const ChatPage = ({
       return;
     }
     try {
-      const authHeader = { Authorization: `Bearer ${token.trim()}` };
       await axios.put(
         `${API_BASE}/api/v1/chat/${uuid}`,
-        { title: trimmed },
-        { headers: authHeader }
+        { title: trimmed }
       );
       setChats((prev) =>
         prev.map((chat) =>
@@ -192,8 +180,8 @@ const ChatPage = ({
 
 
   useEffect(() => {
-    if (!chatUuid || !hasToken) {
-      if (!chatUuid && !loading) {
+    if (!chatUuid) {
+      if (!loading) {
         setMessages([]);
       }
       return;
@@ -205,10 +193,8 @@ const ChatPage = ({
     const loadHistory = async () => {
       setHistoryLoading(true);
       try {
-        const authHeader = { Authorization: `Bearer ${token.trim()}` };
         const res = await axios.get(
-          `${API_BASE}/api/v1/chat/${chatUuid}/messages`,
-          { headers: authHeader }
+          `${API_BASE}/api/v1/chat/${chatUuid}/messages`
         );
         if (cancelled) {
           return;
@@ -236,7 +222,7 @@ const ChatPage = ({
     return () => {
       cancelled = true;
     };
-  }, [chatUuid, hasToken, token]);
+  }, [chatUuid]);
 
   useEffect(() => {
     userScrollingRef.current = false;
@@ -267,16 +253,11 @@ const ChatPage = ({
     if (chatUuid && !forceNew) {
       return chatUuid;
     }
-    const authHeader = { Authorization: `Bearer ${token.trim()}` };
-    const res = await axios.post(
-      `${API_BASE}/api/v1/chat`,
-      {
-        kb_uuid: kbUuid.trim() || null,
-        title: null,
-        exclude_kb_qa: defaultExcludeQa,
-      },
-      { headers: authHeader }
-    );
+    const res = await axios.post(`${API_BASE}/api/v1/chat`, {
+      kb_uuid: kbUuid.trim() || null,
+      title: null,
+      exclude_kb_qa: defaultExcludeQa,
+    });
     const created = res.data?.data;
     const createdUuid: string | null =
       (created?.uuid as string | undefined) ?? null;
@@ -309,16 +290,14 @@ const ChatPage = ({
   };
 
   const handleToggleCurrentExcludeQa = async (value: boolean) => {
-    if (!chatUuid || !hasToken) {
+    if (!chatUuid) {
       handleToggleDefaultExcludeQa(value);
       return;
     }
-    const authHeader = { Authorization: `Bearer ${token.trim()}` };
     try {
       await axios.put(
         `${API_BASE}/api/v1/chat/${chatUuid}`,
-        { exclude_kb_qa: value },
-        { headers: authHeader }
+        { exclude_kb_qa: value }
       );
       setChats((prev) =>
         prev.map((chat) =>
@@ -343,10 +322,7 @@ const ChatPage = ({
       `${API_BASE}/api/v1/chat/${currentChatUuid}/message/stream`,
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${token.trim()}`,
-          "Content-Type": "application/json",
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content: question }),
       }
     );
@@ -486,7 +462,7 @@ const ChatPage = ({
 
   const handleSend = async () => {
     const question = input.trim();
-    if (!question || !hasToken || loading) return;
+    if (!question || loading) return;
 
     setError(null);
     setInput("");
@@ -565,11 +541,6 @@ const ChatPage = ({
             >
               New chat
             </button>
-            {onLogout && (
-              <button style={styles.logoutBtn} onClick={onLogout}>
-                Sign out
-              </button>
-            )}
           </div>
           <div style={styles.chatListHeader}>
             <div>Existing chats</div>
@@ -753,12 +724,12 @@ const ChatPage = ({
                 }
               }}
               rows={2}
-              disabled={!hasToken || loading}
+              disabled={loading}
             />
             <button
               style={styles.sendBtn}
               onClick={handleSend}
-              disabled={!hasToken || loading || !input.trim()}
+              disabled={loading || !input.trim()}
             >
               {loading ? "Sending…" : "Send"}
             </button>
