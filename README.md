@@ -2,21 +2,19 @@
 
 AtlasKB is a full-stack knowledge management platform that lets teams ingest notes, search them in Elasticsearch, and chat with an OpenAI-powered assistant that cites the knowledge base.
 
-The repository contains both the **FastAPI backend** (auth, KB CRUD, chat/QA workflows, OpenAI + Elasticsearch integration) and the **Vite + React frontend** (login, chat console, keyword search, KB manager).
-
 ---
 
 ## Feature Overview
 
 | Area | Capabilities |
 | ---- | ------------ |
-| Knowledge bases | Create/list/delete, copy UUIDs for binding, export Zip bundles (docs + embeddings) for backup or migration. |
-| Document ingestion | Upload markdown/txt, CSV, DOCX, PPTX, or PDF files to auto-create KB docs (embeddings generated on import). |
-| Document store | Chat/QA turns automatically become `Q:` / `A:` documents, chunked and embedded into ES (`kb_index`, `kb_doc_index`, `kb_doc_embed_index`). |
-| Chat workspace | Multi-turn chat with KB binding, rename chats, clear conversation, view referenced snippets, switch between chats. |
+| Knowledge Bases | create/list/delete |
+| Document Ingestion | upload markdown/txt, CSV, DOCX, PPTX, or PDF files to auto-create KB docs |
+| Document store | chat/QA turns automatically become `Q:` / `A:` documents, chunked and embedded into ES |
+| Chat workspace | multi-turn chat with KB binding, rename chats, clear conversation, view referenced snippets, switch between chats. |
 | QA API | retrieves vector-similar chunks and asks OpenAI for an answer, writing results back to the KB. |
-| Keyword search | Dedicated UI + API using ES `multi_match` with highlighting—no OpenAI call, perfect for deterministic audits. |
-| Auth | JWT login/registration, email-or-username login, bcrypt hashing, precise error handling. |
+| Keyword search | dedicated UI + API with highlighting—no OpenAI call, perfect for deterministic audits. |
+| Auth | JWT login/registration, email-or-username login. |
 
 ---
 
@@ -25,13 +23,9 @@ The repository contains both the **FastAPI backend** (auth, KB CRUD, chat/QA wor
 ```
 React + Vite UI  ──────►  FastAPI backend
                          │
-                         ├─ OpenAI API (chat + embeddings)
-                         └─ Elasticsearch (kb_index, kb_doc_index, kb_doc_embed_index)
+                         ├─ OpenAI API 
+                         └─ Elasticsearch
 ```
-
-- Chat/QA: embed question → fetch top KB chunks via ES dense vectors → append to OpenAI prompt → save answer + embedding.
-- Keyword search: call `/fulltext-search`, which runs ES `multi_match` + highlighting, returning scored snippets (no OpenAI dependency).
-- Export: backend bundles `kb.json`, `docs.json`, `embeddings.json` in Zip; frontend downloads via the Knowledge Bases tab.
 
 ---
 
@@ -41,7 +35,7 @@ React + Vite UI  ──────►  FastAPI backend
 
 - Python 3.10+
 - Node.js 18+
-- Docker Desktop (for Elasticsearch)
+- Docker Desktop
 - OpenAI API key
 
 ### Backend
@@ -72,17 +66,6 @@ npm run dev                      # http://127.0.0.1:5173
 ```
 ---
 
-## Demo
-
-| Login & Tabs | Chat Workspace |
-| --- | --- |
-| ![Login](demo/4vv.jpg) | ![Chat](demo/3v.jpg) |
-
-| Keyword Search | Knowledge Bases |
-| --- | --- |
-| ![Search](demo/2v.jpg) | ![Knowledge Bases](demo/2vv.jpg) |
-
----
 
 
 
