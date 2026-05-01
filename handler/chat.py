@@ -1,4 +1,4 @@
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query, HTTPException
 from fastapi.responses import StreamingResponse
@@ -10,7 +10,10 @@ from service import chat as chat_service
 
 
 class ChatUpdateRequest(BaseModel):
-    title: str
+    """Update chat title and/or settings. All fields optional."""
+
+    title: Optional[str] = None
+    exclude_kb_qa: Optional[bool] = None
 
 
 router = APIRouter(tags=["chat"])
@@ -49,14 +52,22 @@ async def delete_chat(
     return {"code": 200, "msg": "delete success"}
 
 
-@router.put("/chat/{chat_uuid}", summary="update chat title")
-async def update_chat_title(
+@router.put("/chat/{chat_uuid}", summary="update chat title and/or settings")
+async def update_chat(
     chat_uuid: str,
     req: ChatUpdateRequest,
     current_user: UserClaim = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    ok = chat_service.update_chat_title_service(
-        current_user.uuid, chat_uuid, req.title
+    if req.title is None and req.exclude_kb_qa is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": 400, "msg": "no fields to update"},
+        )
+    ok = chat_service.update_chat_settings_service(
+        current_user.uuid,
+        chat_uuid,
+        title=req.title,
+        exclude_kb_qa=req.exclude_kb_qa,
     )
     if not ok:
         raise HTTPException(
@@ -113,6 +124,16 @@ async def send_message_stream(
             if chunk:
                 yield chunk.encode("utf-8")
 
-    return StreamingResponse(iter_chunks(), media_type="text/plain; charset=utf-8")
+    # SSE: each frame is `data: <json>\n\n`,
+    # see service.chat.stream_message_service for the protocol.
+    return StreamingResponse(
+        iter_chunks(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            # disable buffering at common reverse proxies (nginx) so frames flush promptly
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 

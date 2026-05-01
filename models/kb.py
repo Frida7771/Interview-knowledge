@@ -38,6 +38,9 @@ class KnowledgeDocument(BaseModel):
     create_at: int
     update_at: int
     dedup_key: Optional[str] = None
+    # provenance: "upload" for user-imported/manual docs, "qa" for chat-saved Q&A.
+    # legacy docs may have None; treated as "upload" for display/filter purposes.
+    source: Optional[str] = None
 
 
 class KnowledgeDocumentCreate(BaseModel):

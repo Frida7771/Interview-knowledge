@@ -144,10 +144,10 @@ def create_doc_service(
         content=req.content,
         create_at=_now_ms(),
         update_at=_now_ms(),
+        source="upload",
     )
     create_doc(doc.dict())
 
-    # generate embedding and write into
     _generate_and_store_embeddings_for_doc(doc)
 
     return doc
@@ -230,7 +230,12 @@ def _generate_and_store_embeddings_for_doc(doc: KnowledgeDocument) -> None:
                 "create_at": _now_ms(),
             }
         )
-    upsert_doc_embeddings(doc.kb_uuid, doc.uuid, vectors)
+    upsert_doc_embeddings(
+        doc.kb_uuid,
+        doc.uuid,
+        vectors,
+        source=doc.source or "upload",
+    )
 
 
 def qa_service(owner_uuid: str, kb_uuid: str, question: str, top_k: int = 3) -> Optional[KnowledgeQAReply]:
@@ -299,6 +304,7 @@ def save_qa_to_kb(kb_uuid: str, question: str, answer: str) -> None:
                 "title": new_title,
                 "content": new_content,
                 "update_at": _now_ms(),
+                "source": "qa",
             },
         )
     else:
@@ -311,6 +317,7 @@ def save_qa_to_kb(kb_uuid: str, question: str, answer: str) -> None:
             create_at=_now_ms(),
             update_at=_now_ms(),
             dedup_key=dedup_key,
+            source="qa",
         )
         create_doc(doc.dict())
 
@@ -329,6 +336,7 @@ def save_qa_to_kb(kb_uuid: str, question: str, answer: str) -> None:
                 "create_at": _now_ms(),
             }
         ],
+        source="qa",
     )
 
 
@@ -432,13 +440,18 @@ def _retrieve_context_chunks(
     question: str,
     top_k: int = 3,
     score_threshold: float = 0.2,
+    exclude_sources: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Retrieve top_k most relevant chunks from KB embeddings.
     Falls back gracefully if no embeddings exist or ES vector search fails.
+
+    `exclude_sources` filters out embeddings tagged with specific provenance
+    (e.g. ["qa"] to keep auto-saved Q&A out of the RAG pool).
     """
     query_vector = create_embeddings(question)
     scored: List[Dict[str, Any]] = []
+    exclude_set = set(exclude_sources or [])
 
     try:
         scored = [
@@ -447,12 +460,15 @@ def _retrieve_context_chunks(
                 kb_uuid,
                 query_vector,
                 top_k=max(top_k, 5),
+                exclude_sources=exclude_sources,
             )
             if item.get("score", 0.0) >= score_threshold
         ]
     except Exception as exc:  # pylint: disable=broad-except
         print(f"[WARN] ES vector search failed, fallback to local scoring: {exc}")
         vectors = list_doc_embeddings(kb_uuid)
+        if exclude_set:
+            vectors = [v for v in vectors if v.get("source") not in exclude_set]
         scored = _score_vectors_locally(
             vectors,
             query_vector,
@@ -508,6 +524,7 @@ def _score_vectors_locally(
                 "doc_uuid": item.get("doc_uuid"),
                 "chunk": item.get("chunk", ""),
                 "score": score,
+                "source": item.get("source"),
             }
         )
     scored.sort(key=lambda x: x["score"], reverse=True)

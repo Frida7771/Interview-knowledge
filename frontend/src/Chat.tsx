@@ -2,20 +2,41 @@ import { useEffect, useRef, useState } from "react";
 import axios from "axios";
 import { API_BASE } from "./config";
 
+type ContextItem = {
+  chunk: string;
+  source?: string | null;
+  score?: number | null;
+};
+
 type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
   context?: string[];
+  contextItems?: ContextItem[];
 };
 
 type ChatSummary = {
   uuid: string;
   title: string;
   update_at?: number;
+  exclude_kb_qa?: boolean;
 };
 
 const CHAT_STORAGE_KEY = "kb-last-chat";
+const EXCLUDE_QA_STORAGE_KEY = "kb-default-exclude-qa";
+
+const sourceLabel = (source?: string | null): string => {
+  if (source === "qa") return "Prior chat Q&A";
+  if (source === "upload") return "Uploaded document";
+  return "Knowledge base";
+};
+
+const sourceTone = (source?: string | null): string => {
+  if (source === "qa") return "#7c3aed";
+  if (source === "upload") return "#2563eb";
+  return "#475569";
+};
 
 type ChatPageProps = {
   token: string;
@@ -73,6 +94,12 @@ const ChatPage = ({
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [chatsLoading, setChatsLoading] = useState(false);
   const [chatListError, setChatListError] = useState<string | null>(null);
+  const [defaultExcludeQa, setDefaultExcludeQa] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem(EXCLUDE_QA_STORAGE_KEY) === "1";
+  });
+  const currentChat = chats.find((c) => c.uuid === chatUuid);
+  const currentExcludeQa = currentChat?.exclude_kb_qa ?? defaultExcludeQa;
   const chatBoxRef = useRef<HTMLDivElement | null>(null);
   const userScrollingRef = useRef(false);
 
@@ -243,6 +270,7 @@ const ChatPage = ({
       {
         kb_uuid: kbUuid.trim() || null,
         title: null,
+        exclude_kb_qa: defaultExcludeQa,
       },
       { headers: authHeader }
     );
@@ -257,12 +285,51 @@ const ChatPage = ({
       uuid: createdUuid,
       title: created?.title || "Untitled chat",
       update_at: created?.update_at ?? Date.now(),
+      exclude_kb_qa: !!created?.exclude_kb_qa,
     };
     setChats((prev) => [
       normalizedChat,
       ...prev.filter((c) => c.uuid !== createdUuid),
     ]);
     return createdUuid;
+  };
+
+  const handleToggleDefaultExcludeQa = (value: boolean) => {
+    setDefaultExcludeQa(value);
+    if (typeof window !== "undefined") {
+      if (value) {
+        window.localStorage.setItem(EXCLUDE_QA_STORAGE_KEY, "1");
+      } else {
+        window.localStorage.removeItem(EXCLUDE_QA_STORAGE_KEY);
+      }
+    }
+  };
+
+  const handleToggleCurrentExcludeQa = async (value: boolean) => {
+    if (!chatUuid || !hasToken) {
+      handleToggleDefaultExcludeQa(value);
+      return;
+    }
+    const authHeader = { Authorization: `Bearer ${token.trim()}` };
+    try {
+      await axios.put(
+        `${API_BASE}/api/v1/chat/${chatUuid}`,
+        { exclude_kb_qa: value },
+        { headers: authHeader }
+      );
+      setChats((prev) =>
+        prev.map((chat) =>
+          chat.uuid === chatUuid ? { ...chat, exclude_kb_qa: value } : chat
+        )
+      );
+    } catch (e: any) {
+      const msg =
+        e?.response?.data?.detail?.msg ||
+        e?.response?.data?.msg ||
+        e?.message ||
+        "Failed to update chat settings";
+      setError(String(msg));
+    }
   };
 
   const streamAssistantReply = async (
@@ -308,46 +375,102 @@ const ChatPage = ({
     const reader = response.body?.getReader();
     const decoder = new TextDecoder();
 
+    const applyEvent = (event: any) => {
+      if (!event || typeof event !== "object") return;
+      if (event.type === "text" && typeof event.content === "string") {
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === assistantId
+              ? { ...msg, content: msg.content + event.content }
+              : msg
+          )
+        );
+      } else if (event.type === "meta" && Array.isArray(event.context_items)) {
+        const items: ContextItem[] = event.context_items.map((it: any) => ({
+          chunk: typeof it?.chunk === "string" ? it.chunk : "",
+          source: it?.source ?? null,
+          score: typeof it?.score === "number" ? it.score : null,
+        }));
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === assistantId ? { ...msg, contextItems: items } : msg
+          )
+        );
+      }
+    };
+
+    const parseEventBlock = (block: string) => {
+      // SSE frame: one or more lines, each prefixed with a field name.
+      // We only care about `data:` lines; multiple data lines in the same
+      // event must be re-joined with "\n" per the spec.
+      const dataLines: string[] = [];
+      for (const rawLine of block.split("\n")) {
+        if (!rawLine || rawLine.startsWith(":")) continue; // skip comments
+        if (!rawLine.startsWith("data:")) continue;
+        // strip "data:" plus optional single leading space
+        let value = rawLine.slice(5);
+        if (value.startsWith(" ")) value = value.slice(1);
+        dataLines.push(value);
+      }
+      if (dataLines.length === 0) return;
+      const payload = dataLines.join("\n");
+      try {
+        applyEvent(JSON.parse(payload));
+      } catch (_) {
+        // tolerate malformed payload
+      }
+    };
+
+    const consumeBuffer = (buffer: string, flush: boolean): string => {
+      let working = buffer;
+      // SSE delimiter is a blank line. Tolerate \r\n\r\n too.
+      const splitOn = (b: string): { event?: string; rest: string } => {
+        const idxN = b.indexOf("\n\n");
+        const idxR = b.indexOf("\r\n\r\n");
+        let cut = -1;
+        let sepLen = 0;
+        if (idxN >= 0 && (idxR < 0 || idxN < idxR)) {
+          cut = idxN;
+          sepLen = 2;
+        } else if (idxR >= 0) {
+          cut = idxR;
+          sepLen = 4;
+        }
+        if (cut < 0) return { rest: b };
+        return { event: b.slice(0, cut), rest: b.slice(cut + sepLen) };
+      };
+
+      while (true) {
+        const { event, rest } = splitOn(working);
+        if (event === undefined) break;
+        working = rest;
+        const block = event.trim();
+        if (block) parseEventBlock(block);
+      }
+      if (flush) {
+        const tail = working.trim();
+        if (tail) parseEventBlock(tail);
+        return "";
+      }
+      return working;
+    };
+
     try {
       if (!reader) {
         const text = await response.text();
-        if (text) {
-          setMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === assistantId
-                ? { ...msg, content: msg.content + text }
-                : msg
-            )
-          );
-        }
+        consumeBuffer(text, true);
         return;
       }
 
+      let buffer = "";
       while (true) {
         const { value, done } = await reader.read();
-        if (done) {
-          break;
-        }
-        const chunk = decoder.decode(value, { stream: true });
-        if (!chunk) continue;
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantId
-              ? { ...msg, content: msg.content + chunk }
-              : msg
-          )
-        );
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        buffer = consumeBuffer(buffer, false);
       }
-      const remaining = decoder.decode();
-      if (remaining) {
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantId
-              ? { ...msg, content: msg.content + remaining }
-              : msg
-          )
-        );
-      }
+      buffer += decoder.decode();
+      consumeBuffer(buffer, true);
     } catch (err) {
       setMessages((prev) => prev.filter((msg) => msg.id !== assistantId));
       throw err;
@@ -408,6 +531,23 @@ const ChatPage = ({
             value={kbUuid}
             onChange={(e) => handleKbChange(e.target.value)}
           />
+          <label style={styles.toggleRow}>
+            <input
+              type="checkbox"
+              checked={!!currentExcludeQa}
+              onChange={(e) =>
+                chatUuid
+                  ? handleToggleCurrentExcludeQa(e.target.checked)
+                  : handleToggleDefaultExcludeQa(e.target.checked)
+              }
+            />
+            <span>
+              Exclude prior chat Q&amp;A from RAG
+              {!chatUuid && (
+                <span style={styles.toggleHint}> (default for new chats)</span>
+              )}
+            </span>
+          </label>
           <div style={styles.buttonColumn}>
             <button
               style={styles.newChatBtn}
@@ -529,15 +669,52 @@ const ChatPage = ({
                     }}
                   >
                     {m.content}
-                    {m.context && m.context.length > 0 && (
+                    {m.contextItems && m.contextItems.length > 0 ? (
                       <div style={styles.contextBox}>
                         <div style={styles.contextTitle}>Referenced snippets</div>
-                        {m.context.map((chunk, idx) => (
-                          <div key={`${m.id}-ctx-${idx}`} style={styles.contextChunk}>
-                            {chunk}
+                        {m.contextItems.map((item, idx) => (
+                          <div
+                            key={`${m.id}-ctx-${idx}`}
+                            style={{
+                              ...styles.contextChunk,
+                              borderLeftColor: sourceTone(item.source),
+                            }}
+                          >
+                            <div style={styles.contextChunkMeta}>
+                              <span
+                                style={{
+                                  ...styles.contextSourcePill,
+                                  background: `${sourceTone(item.source)}20`,
+                                  color: sourceTone(item.source),
+                                }}
+                              >
+                                {sourceLabel(item.source)}
+                              </span>
+                              {typeof item.score === "number" && (
+                                <span style={styles.contextScore}>
+                                  score {item.score.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+                            <div>{item.chunk}</div>
                           </div>
                         ))}
                       </div>
+                    ) : (
+                      m.context &&
+                      m.context.length > 0 && (
+                        <div style={styles.contextBox}>
+                          <div style={styles.contextTitle}>Referenced snippets</div>
+                          {m.context.map((chunk, idx) => (
+                            <div
+                              key={`${m.id}-ctx-${idx}`}
+                              style={styles.contextChunk}
+                            >
+                              {chunk}
+                            </div>
+                          ))}
+                        </div>
+                      )
                     )}
                   </div>
                 </div>
@@ -657,6 +834,8 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 15,
     lineHeight: 1.6,
     wordBreak: "break-word",
+    // preserve newlines emitted by the model (lists, paragraphs, code blocks)
+    whiteSpace: "pre-wrap",
   },
   inputRow: {
     display: "flex",
@@ -804,9 +983,39 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 13,
     color: "#0f172a",
     whiteSpace: "pre-wrap",
-    marginBottom: 6,
+    marginBottom: 8,
     paddingLeft: 10,
     borderLeft: "3px solid #2563eb",
+  },
+  contextChunkMeta: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 4,
+  },
+  contextSourcePill: {
+    fontSize: 11,
+    fontWeight: 600,
+    padding: "2px 8px",
+    borderRadius: 999,
+    letterSpacing: 0.2,
+  },
+  contextScore: {
+    fontSize: 11,
+    color: "#64748b",
+  },
+  toggleRow: {
+    display: "flex",
+    alignItems: "flex-start",
+    gap: 8,
+    fontSize: 13,
+    color: "#0f172a",
+    cursor: "pointer",
+    lineHeight: 1.4,
+  },
+  toggleHint: {
+    color: "#94a3b8",
+    fontSize: 12,
   },
   hintBox: {
     marginTop: "auto",

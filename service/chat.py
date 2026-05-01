@@ -1,6 +1,7 @@
+import json
 import uuid
 from datetime import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Iterator, Tuple
 
 from dao.chat_dao import (
     create_chat,
@@ -11,9 +12,21 @@ from dao.chat_dao import (
     append_message,
     list_messages,
 )
-from models.chat import Chat, ChatCreate, ChatMessage, ChatMessageCreate, ChatReply
+from models.chat import (
+    Chat,
+    ChatCreate,
+    ChatMessage,
+    ChatMessageCreate,
+    ChatReply,
+    ContextItem,
+)
 from service.kb import save_qa_to_kb, get_owned_kb, _retrieve_context_chunks
 from service.openai_service import chat_completion, stream_chat_completion
+
+
+# Sources that count as "auto-saved Q&A" and can be excluded from RAG when the
+# user opts to keep prior chat answers from contaminating future answers.
+QA_SOURCE_TAGS: List[str] = ["qa"]
 
 
 DEFAULT_CHAT_TITLE = "Untitled chat"
@@ -64,6 +77,7 @@ def create_chat_service(user_uuid: str, req: ChatCreate) -> Chat:
         user_uuid=user_uuid,
         create_at=_now_ms(),
         update_at=_now_ms(),
+        exclude_kb_qa=bool(req.exclude_kb_qa) if req.exclude_kb_qa is not None else False,
     )
     create_chat(chat.dict())
 
@@ -83,17 +97,34 @@ def delete_chat_service(user_uuid: str, chat_uuid: str) -> bool:
 
 
 def update_chat_title_service(user_uuid: str, chat_uuid: str, title: str) -> bool:
+    """Backwards-compatible title-only update. Prefer update_chat_settings_service."""
+    return update_chat_settings_service(user_uuid, chat_uuid, title=title)
+
+
+def update_chat_settings_service(
+    user_uuid: str,
+    chat_uuid: str,
+    title: Optional[str] = None,
+    exclude_kb_qa: Optional[bool] = None,
+) -> bool:
+    """
+    Update chat title and/or RAG settings. Pass only the fields you want to change.
+    Returns False when the chat is missing or not owned by the user.
+    """
     chat_data = get_chat(chat_uuid)
     if not chat_data or chat_data.get("user_uuid") != user_uuid:
         return False
-    new_title = title.strip() or "Untitled chat"
-    update_chat(
-        chat_uuid,
-        {
-            "title": new_title,
-            "update_at": _now_ms(),
-        },
-    )
+
+    fields: Dict[str, Any] = {}
+    if title is not None:
+        fields["title"] = title.strip() or "Untitled chat"
+    if exclude_kb_qa is not None:
+        fields["exclude_kb_qa"] = bool(exclude_kb_qa)
+    if not fields:
+        return True
+
+    fields["update_at"] = _now_ms()
+    update_chat(chat_uuid, fields)
     return True
 
 
@@ -140,6 +171,18 @@ def send_message_service(
 def stream_message_service(
     user_uuid: str, chat_uuid: str, req: ChatMessageCreate
 ):
+    """
+    Wrap stream_reply_generator into SSE (text/event-stream) frames.
+
+    Each event is a single `data:` line carrying a JSON payload, terminated by
+    a blank line, per the SSE spec:
+
+        data: {"type":"meta","context_items":[...]}\n\n   (only when KB chunks exist)
+        data: {"type":"text","content":"..."}\n\n         (one per streamed delta)
+
+    Newlines inside model output are preserved verbatim inside the JSON
+    "content" string and rendered by the client.
+    """
     chat_data = get_chat(chat_uuid)
     if not chat_data or chat_data.get("user_uuid") != user_uuid:
         return None
@@ -157,12 +200,47 @@ def stream_message_service(
     append_message(user_msg.dict())
 
     def generator():
-        for chunk in stream_reply_generator(chat_obj, req.content):
-            if chunk:
-                yield chunk
+        for event_type, payload in stream_reply_generator(chat_obj, req.content):
+            if event_type == "text":
+                data = json.dumps({"type": "text", "content": payload}, ensure_ascii=False)
+            elif event_type == "meta":
+                data = json.dumps({"type": "meta", **payload}, ensure_ascii=False)
+            else:
+                continue
+            yield f"data: {data}\n\n"
         update_chat(chat_uuid, {"update_at": _now_ms(), "title": chat_obj.title})
 
     return generator()
+
+
+def _retrieve_kb_chunks_for_chat(
+    chat_obj: Chat, question: str
+) -> List[Dict[str, Any]]:
+    """Retrieve RAG chunks for a chat, honoring the chat's exclude_kb_qa flag."""
+    if not chat_obj.kb_uuid:
+        return []
+    if not get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
+        return []
+    exclude_sources = QA_SOURCE_TAGS if chat_obj.exclude_kb_qa else None
+    return _retrieve_context_chunks(
+        chat_obj.kb_uuid,
+        question,
+        top_k=3,
+        exclude_sources=exclude_sources,
+    )
+
+
+def _chunks_to_context_items(kb_chunks: List[Dict[str, Any]]) -> List[ContextItem]:
+    items: List[ContextItem] = []
+    for item in kb_chunks:
+        items.append(
+            ContextItem(
+                chunk=item.get("chunk", ""),
+                source=item.get("source"),
+                score=item.get("score"),
+            )
+        )
+    return items
 
 
 def _generate_and_store_reply(chat_obj: Chat, question: str) -> ChatReply:
@@ -170,9 +248,7 @@ def _generate_and_store_reply(chat_obj: Chat, question: str) -> ChatReply:
     Use conversation history plus optional KB RAG snippets when chat has kb_uuid bound.
     After reply, still writes Q&A into KB for later retrieval.
     """
-    kb_chunks: List[Dict[str, Any]] = []
-    if chat_obj.kb_uuid and get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
-        kb_chunks = _retrieve_context_chunks(chat_obj.kb_uuid, question, top_k=3)
+    kb_chunks = _retrieve_kb_chunks_for_chat(chat_obj, question)
 
     history_docs = list_messages(chat_obj.uuid, limit=20)
     messages = _build_completion_messages(
@@ -182,7 +258,6 @@ def _generate_and_store_reply(chat_obj: Chat, question: str) -> ChatReply:
     )
     answer = chat_completion(messages)
 
-    # 2. insert assistant message
     assistant_msg = ChatMessage(
         uuid=str(uuid.uuid4()),
         chat_uuid=chat_obj.uuid,
@@ -192,19 +267,31 @@ def _generate_and_store_reply(chat_obj: Chat, question: str) -> ChatReply:
     )
     append_message(assistant_msg.dict())
 
-    # 3. if kb_uuid is bound, write Q&A as doc into the kb, and generate vector for the answer
     if chat_obj.kb_uuid:
         if get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
             save_qa_to_kb(chat_obj.kb_uuid, question, answer)
 
-    context_texts = [item["chunk"] for item in kb_chunks]
-    return ChatReply(answer=answer, context=context_texts)
+    context_items = _chunks_to_context_items(kb_chunks)
+    context_texts = [item.chunk for item in context_items]
+    return ChatReply(
+        answer=answer,
+        context=context_texts,
+        context_items=context_items,
+    )
 
 
-def stream_reply_generator(chat_obj: Chat, question: str):
-    kb_chunks: List[Dict[str, Any]] = []
-    if chat_obj.kb_uuid and get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
-        kb_chunks = _retrieve_context_chunks(chat_obj.kb_uuid, question, top_k=3)
+def stream_reply_generator(
+    chat_obj: Chat, question: str
+) -> Iterator[Tuple[str, Any]]:
+    """
+    Yield typed events for streaming:
+      ("meta", {"context_items": [...]})  - only when KB context exists, sent first
+      ("text", "<delta>")                 - one per OpenAI delta chunk
+    """
+    kb_chunks = _retrieve_kb_chunks_for_chat(chat_obj, question)
+    if kb_chunks:
+        items = _chunks_to_context_items(kb_chunks)
+        yield ("meta", {"context_items": [item.dict() for item in items]})
 
     history_docs = list_messages(chat_obj.uuid, limit=20)
     messages = _build_completion_messages(
@@ -216,7 +303,7 @@ def stream_reply_generator(chat_obj: Chat, question: str):
     for chunk in stream_chat_completion(messages):
         if chunk:
             buffer += chunk
-            yield chunk
+            yield ("text", chunk)
     if buffer:
         assistant_msg = ChatMessage(
             uuid=str(uuid.uuid4()),

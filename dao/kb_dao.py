@@ -39,15 +39,21 @@ def _ensure_indices(client: Elasticsearch) -> None:
                     "create_at": {"type": "long"},
                     "update_at": {"type": "long"},
                     "dedup_key": {"type": "keyword"},
+                    "source": {"type": "keyword"},
                 }
             },
         )
     else:
-        # idempotent forward-migration for existing indices created before dedup_key existed
+        # idempotent forward-migration for fields added after the index was first created
         try:
             client.indices.put_mapping(
                 index=KB_DOC_INDEX,
-                body={"properties": {"dedup_key": {"type": "keyword"}}},
+                body={
+                    "properties": {
+                        "dedup_key": {"type": "keyword"},
+                        "source": {"type": "keyword"},
+                    }
+                },
             )
         except Exception:  # pylint: disable=broad-except
             pass
@@ -67,9 +73,18 @@ def _ensure_indices(client: Elasticsearch) -> None:
                         "dims": 1536,
                     },
                     "create_at": {"type": "long"},
+                    "source": {"type": "keyword"},
                 }
             },
         )
+    else:
+        try:
+            client.indices.put_mapping(
+                index=KB_DOC_EMBED_INDEX,
+                body={"properties": {"source": {"type": "keyword"}}},
+            )
+        except Exception:  # pylint: disable=broad-except
+            pass
 
 
 # ==== kb ====
@@ -78,13 +93,14 @@ def _ensure_indices(client: Elasticsearch) -> None:
 def create_kb(doc: Dict[str, Any]) -> None:
     client = get_es_client()
     _ensure_indices(client)
-    client.index(index=KB_INDEX, document=doc)
+    # refresh="wait_for" makes the new doc immediately visible to subsequent
+    # searches (e.g. the frontend re-fetching the list right after create).
+    client.index(index=KB_INDEX, document=doc, refresh="wait_for")
 
 
 def update_kb(uuid: str, fields: Dict[str, Any], owner_uuid: Optional[str] = None) -> None:
     client = get_es_client()
     _ensure_indices(client)
-    # get _id and then update
     query: Dict[str, Any] = {"term": {"uuid": uuid}}
     if owner_uuid:
         query = {
@@ -100,7 +116,7 @@ def update_kb(uuid: str, fields: Dict[str, Any], owner_uuid: Optional[str] = Non
     if not hits:
         return
     kb_id = hits[0]["_id"]
-    client.update(index=KB_INDEX, id=kb_id, doc=fields)
+    client.update(index=KB_INDEX, id=kb_id, doc=fields, refresh="wait_for")
 
 
 def delete_kb(uuid: str) -> None:
@@ -110,11 +126,20 @@ def delete_kb(uuid: str) -> None:
     res = client.search(index=KB_INDEX, query={"term": {"uuid": uuid}})
     hits = res.get("hits", {}).get("hits", [])
     for hit in hits:
-        client.delete(index=KB_INDEX, id=hit["_id"])
+        client.delete(index=KB_INDEX, id=hit["_id"], refresh="wait_for")
 
-    # cascade delete doc and vector
-    client.delete_by_query(index=KB_DOC_INDEX, body={"query": {"term": {"kb_uuid": uuid}}})
-    client.delete_by_query(index=KB_DOC_EMBED_INDEX, body={"query": {"term": {"kb_uuid": uuid}}})
+    # cascade delete doc and vector;
+    # delete_by_query takes `refresh=True` (boolean) instead of "wait_for".
+    client.delete_by_query(
+        index=KB_DOC_INDEX,
+        body={"query": {"term": {"kb_uuid": uuid}}},
+        refresh=True,
+    )
+    client.delete_by_query(
+        index=KB_DOC_EMBED_INDEX,
+        body={"query": {"term": {"kb_uuid": uuid}}},
+        refresh=True,
+    )
 
 
 def list_kb(page: int, size: int, owner_uuid: str) -> Dict[str, Any]:
@@ -158,7 +183,7 @@ def get_kb(uuid: str, owner_uuid: Optional[str] = None) -> Optional[Dict[str, An
 def create_doc(doc: Dict[str, Any]) -> None:
     client = get_es_client()
     _ensure_indices(client)
-    client.index(index=KB_DOC_INDEX, document=doc)
+    client.index(index=KB_DOC_INDEX, document=doc, refresh="wait_for")
 
 
 def update_doc(uuid: str, fields: Dict[str, Any]) -> None:
@@ -169,22 +194,21 @@ def update_doc(uuid: str, fields: Dict[str, Any]) -> None:
     if not hits:
         return
     doc_id = hits[0]["_id"]
-    client.update(index=KB_DOC_INDEX, id=doc_id, doc=fields)
+    client.update(index=KB_DOC_INDEX, id=doc_id, doc=fields, refresh="wait_for")
 
 
 def delete_doc(uuid: str) -> None:
     client = get_es_client()
     _ensure_indices(client)
-    # delete doc
     res = client.search(index=KB_DOC_INDEX, query={"term": {"uuid": uuid}})
     hits = res.get("hits", {}).get("hits", [])
     for hit in hits:
-        client.delete(index=KB_DOC_INDEX, id=hit["_id"])
+        client.delete(index=KB_DOC_INDEX, id=hit["_id"], refresh="wait_for")
 
-    # delete corresponding vector
     client.delete_by_query(
         index=KB_DOC_EMBED_INDEX,
         body={"query": {"term": {"doc_uuid": uuid}}},
+        refresh=True,
     )
 
 
@@ -242,22 +266,28 @@ def get_doc_by_dedup_key(kb_uuid: str, dedup_key: str) -> Optional[Dict[str, Any
 
 
 def upsert_doc_embeddings(
-    kb_uuid: str, doc_uuid: str, chunks_with_embeddings: List[Dict[str, Any]]
+    kb_uuid: str,
+    doc_uuid: str,
+    chunks_with_embeddings: List[Dict[str, Any]],
+    source: Optional[str] = None,
 ) -> None:
     """
     write/update vector information for doc:
     - delete the existing vector corresponding to doc_uuid
     - then batch write new ones
+    `source` is stored on each embedding so vector search can filter by provenance
+    (e.g. exclude auto-saved Q&A from the RAG pool).
     """
     client = get_es_client()
     _ensure_indices(client)
-    # delete old
     client.delete_by_query(
         index=KB_DOC_EMBED_INDEX,
         body={"query": {"term": {"doc_uuid": doc_uuid}}},
+        refresh=True,
     )
-    # 写入新的
-    for item in chunks_with_embeddings:
+    items = list(chunks_with_embeddings)
+    last_idx = len(items) - 1
+    for i, item in enumerate(items):
         body = {
             "uuid": item["uuid"],
             "kb_uuid": kb_uuid,
@@ -266,7 +296,12 @@ def upsert_doc_embeddings(
             "embedding": item["embedding"],
             "create_at": item["create_at"],
         }
-        client.index(index=KB_DOC_EMBED_INDEX, document=body)
+        if source is not None:
+            body["source"] = source
+        # only wait_for on the final write to keep batch writes fast while
+        # still guaranteeing the next vector search sees the new chunks.
+        refresh = "wait_for" if i == last_idx else False
+        client.index(index=KB_DOC_EMBED_INDEX, document=body, refresh=refresh)
 
 
 def list_doc_embeddings(kb_uuid: str) -> List[Dict[str, Any]]:
@@ -288,19 +323,29 @@ def search_doc_embeddings_by_vector(
     kb_uuid: str,
     query_vector: List[float],
     top_k: int = 5,
+    exclude_sources: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Server-side vector similarity search using script_score cosine similarity.
     Returns top_k chunks with their scores.
+
+    When `exclude_sources` is provided, embeddings whose `source` field matches any
+    of those values are filtered out (useful to keep auto-saved Q&A out of RAG).
+    Legacy embeddings without a `source` field are kept (treated as upload-source).
     """
     client = get_es_client()
     _ensure_indices(client)
+    inner_query: Dict[str, Any] = {"bool": {"filter": [{"term": {"kb_uuid": kb_uuid}}]}}
+    if exclude_sources:
+        inner_query["bool"]["must_not"] = [
+            {"terms": {"source": list(exclude_sources)}}
+        ]
     response = client.search(
         index=KB_DOC_EMBED_INDEX,
         size=top_k,
         query={
             "script_score": {
-                "query": {"term": {"kb_uuid": kb_uuid}},
+                "query": inner_query,
                 "script": {
                     "source": "cosineSimilarity(params.query_vector, 'embedding') + 1.0",
                     "params": {"query_vector": query_vector},

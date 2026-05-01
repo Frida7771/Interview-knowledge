@@ -20,9 +20,18 @@ def _ensure_indices(client: Elasticsearch) -> None:
                     "user_uuid": {"type": "keyword"},
                     "create_at": {"type": "long"},
                     "update_at": {"type": "long"},
+                    "exclude_kb_qa": {"type": "boolean"},
                 }
             },
         )
+    else:
+        try:
+            client.indices.put_mapping(
+                index=CHAT_INDEX,
+                body={"properties": {"exclude_kb_qa": {"type": "boolean"}}},
+            )
+        except Exception:  # pylint: disable=broad-except
+            pass
 
     if not client.indices.exists(index=CHAT_MESSAGE_INDEX):
         client.indices.create(
