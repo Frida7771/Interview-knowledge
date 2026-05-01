@@ -1,72 +1,52 @@
-## AtlasKB 
+# AtlasKB
 
-AtlasKB is a full-stack knowledge management platform that lets teams ingest notes, search them in Elasticsearch, and chat with an OpenAI-powered assistant that cites the knowledge base.
+A single-user, local-first knowledge base + RAG chat workbench.
 
----
+Drop in your notes (Markdown / PDF / DOCX / PPTX / CSV / TXT), chat with an
+OpenAI assistant that cites the matching snippets, and have every Q&A turn
+auto-deduped and written back so retrieval gets sharper as you use it.
 
-## Feature Overview
+> Local-only by design — the server binds to `127.0.0.1`, no login layer.
 
-| Area | Capabilities |
-| ---- | ------------ |
-| Knowledge Bases | create/list/delete |
-| Document Ingestion | upload markdown/txt, CSV, DOCX, PPTX, or PDF files to auto-create KB docs |
-| Document store | chat/QA turns automatically become `Q:` / `A:` documents, chunked and embedded into ES |
-| Chat workspace | multi-turn chat with KB binding, rename chats, clear conversation, view referenced snippets, switch between chats. |
-| QA API | retrieves vector-similar chunks and asks OpenAI for an answer, writing results back to the KB. |
-| Keyword search | dedicated UI + API with highlighting—no OpenAI call, perfect for deterministic audits. |
-| Auth | JWT login/registration, email-or-username login. |
+## Features
 
----
+- Smart Markdown-aware chunker with sentence-level overlap and tiktoken budgeting
+- SSE chat streaming with citation pills (KB / chunk position) and an
+  "exclude prior Q&A from RAG" toggle
+- Async, fail-safe Q&A write-back (chat UX is never blocked)
+- Cross-KB BM25 search with `<mark>` highlights, KB filter sidebar, and
+  Flat / Grouped views
 
 ## Architecture
 
 ```
-React + Vite UI  ──────►  FastAPI backend
-                         │
-                         ├─ OpenAI API 
-                         └─ Elasticsearch
+React + Vite UI  ──►  FastAPI (127.0.0.1:8000)
+                          ├─ OpenAI (gpt-4o + ada-002)
+                          └─ Elasticsearch 7.13.4 (Docker)
 ```
 
----
+All persistent state lives in `deploy/elasticsearch/data/`.
 
-## Getting Started
-
-### Prerequisites
-
-- Python 3.10+
-- Node.js 18+
-- Docker Desktop
-- OpenAI API key
-
-### Backend
+## Setup
 
 ```bash
-cd knowledge-base
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+# 1. Elasticsearch + Kibana
+cd deploy && echo 'ELASTIC_PASSWORD=changeme' > .env && docker compose up -d && cd ..
+
+# 2. Backend
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env             # set OPENAI_API_KEY, ELASTIC_PASSWORD, ELASTICSEARCH_URL
+cat > .env <<EOF
+OPENAI_API_KEY=sk-...
+ELASTICSEARCH_URL=http://127.0.0.1:9200
+ELASTIC_USERNAME=elastic
+ELASTIC_PASSWORD=changeme
+EOF
+python main.py            # http://127.0.0.1:8000
 
-cd deploy
-docker-compose up -d             # starts Elasticsearch + Kibana
-cd ..
-
-python main.py                   # http://127.0.0.1:8000
+# 3. Frontend
+cd frontend && npm install && npm run dev   # http://127.0.0.1:5173
 ```
 
-Swagger UI: `http://127.0.0.1:8000/swagger-ui`
-
-### Frontend
-
-```bash
-cd frontend
-npm install
-cp .env.example .env             # configure VITE_API_BASE if needed
-npm run dev                      # http://127.0.0.1:5173
-```
----
-
-
-
-
-Enjoy shipping with AtlasKB! Contributions and ideas are always welcome.
+Swagger UI: <http://127.0.0.1:8000/swagger-ui>.
+Reset everything: stop containers and `rm -rf deploy/elasticsearch/data`.
