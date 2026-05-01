@@ -38,9 +38,19 @@ def _ensure_indices(client: Elasticsearch) -> None:
                     "content": {"type": "text"},
                     "create_at": {"type": "long"},
                     "update_at": {"type": "long"},
+                    "dedup_key": {"type": "keyword"},
                 }
             },
         )
+    else:
+        # idempotent forward-migration for existing indices created before dedup_key existed
+        try:
+            client.indices.put_mapping(
+                index=KB_DOC_INDEX,
+                body={"properties": {"dedup_key": {"type": "keyword"}}},
+            )
+        except Exception:  # pylint: disable=broad-except
+            pass
 
     # vector index (store embeddings for server-side similarity)
     if not client.indices.exists(index=KB_DOC_EMBED_INDEX):
@@ -197,6 +207,31 @@ def get_doc(uuid: str) -> Optional[Dict[str, Any]]:
     client = get_es_client()
     _ensure_indices(client)
     res = client.search(index=KB_DOC_INDEX, query={"term": {"uuid": uuid}})
+    hits = res.get("hits", {}).get("hits", [])
+    if not hits:
+        return None
+    return hits[0]["_source"]
+
+
+def get_doc_by_dedup_key(kb_uuid: str, dedup_key: str) -> Optional[Dict[str, Any]]:
+    """
+    Look up an existing doc inside a KB by its deterministic dedup_key.
+    Returns None if no such doc exists.
+    """
+    client = get_es_client()
+    _ensure_indices(client)
+    res = client.search(
+        index=KB_DOC_INDEX,
+        size=1,
+        query={
+            "bool": {
+                "filter": [
+                    {"term": {"kb_uuid": kb_uuid}},
+                    {"term": {"dedup_key": dedup_key}},
+                ]
+            }
+        },
+    )
     hits = res.get("hits", {}).get("hits", [])
     if not hits:
         return None

@@ -12,7 +12,7 @@ from dao.chat_dao import (
     list_messages,
 )
 from models.chat import Chat, ChatCreate, ChatMessage, ChatMessageCreate, ChatReply
-from service.kb import save_qa_to_kb, get_owned_kb
+from service.kb import save_qa_to_kb, get_owned_kb, _retrieve_context_chunks
 from service.openai_service import chat_completion, stream_chat_completion
 
 
@@ -167,11 +167,19 @@ def stream_message_service(
 
 def _generate_and_store_reply(chat_obj: Chat, question: str) -> ChatReply:
     """
-    Use conversation history to generate reply.
-    If kb_uuid is bound, still write Q&A into KB for later retrieval.
+    Use conversation history plus optional KB RAG snippets when chat has kb_uuid bound.
+    After reply, still writes Q&A into KB for later retrieval.
     """
+    kb_chunks: List[Dict[str, Any]] = []
+    if chat_obj.kb_uuid and get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
+        kb_chunks = _retrieve_context_chunks(chat_obj.kb_uuid, question, top_k=3)
+
     history_docs = list_messages(chat_obj.uuid, limit=20)
-    messages = _build_completion_messages(history_docs, question)
+    messages = _build_completion_messages(
+        history_docs,
+        question,
+        kb_context_chunks=kb_chunks or None,
+    )
     answer = chat_completion(messages)
 
     # 2. insert assistant message
@@ -189,13 +197,21 @@ def _generate_and_store_reply(chat_obj: Chat, question: str) -> ChatReply:
         if get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
             save_qa_to_kb(chat_obj.kb_uuid, question, answer)
 
-    # currently context is conversation history, already used by model
-    return ChatReply(answer=answer, context=[])
+    context_texts = [item["chunk"] for item in kb_chunks]
+    return ChatReply(answer=answer, context=context_texts)
 
 
 def stream_reply_generator(chat_obj: Chat, question: str):
+    kb_chunks: List[Dict[str, Any]] = []
+    if chat_obj.kb_uuid and get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
+        kb_chunks = _retrieve_context_chunks(chat_obj.kb_uuid, question, top_k=3)
+
     history_docs = list_messages(chat_obj.uuid, limit=20)
-    messages = _build_completion_messages(history_docs, question)
+    messages = _build_completion_messages(
+        history_docs,
+        question,
+        kb_context_chunks=kb_chunks or None,
+    )
     buffer = ""
     for chunk in stream_chat_completion(messages):
         if chunk:
@@ -218,15 +234,32 @@ def _build_completion_messages(
     history_docs: List[Dict[str, Any]],
     current_question: str,
     max_turns: int = 10,
+    kb_context_chunks: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, str]]:
     """
     Convert stored chat history into OpenAI chat completion format.
+    When kb_context_chunks is set, inject retrieved KB snippets as an extra system message.
     """
-    base_prompt = (
-        "You are a helpful assistant. Use the previous conversation context to answer. "
-        "If earlier turns contain relevant facts, reference them directly instead of repeating questions."
-    )
+    if kb_context_chunks:
+        base_prompt = (
+            "You are a helpful assistant. Use the previous conversation and any provided "
+            "knowledge base snippets when they are relevant. If the snippets do not contain "
+            "sufficient information, say so clearly instead of fabricating details. When earlier "
+            "turns contain relevant facts, reference them directly instead of repeating questions."
+        )
+    else:
+        base_prompt = (
+            "You are a helpful assistant. Use the previous conversation context to answer. "
+            "If earlier turns contain relevant facts, reference them directly instead of repeating questions."
+        )
     messages: List[Dict[str, str]] = [{"role": "system", "content": base_prompt}]
+    if kb_context_chunks:
+        context_text = "\n\n".join(
+            f"[Score {item['score']:.2f}] {item['chunk']}" for item in kb_context_chunks
+        )
+        messages.append(
+            {"role": "system", "content": f"Knowledge base context:\n{context_text}"}
+        )
 
     last_content = None
     if history_docs:

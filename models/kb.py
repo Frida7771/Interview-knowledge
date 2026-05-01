@@ -37,6 +37,7 @@ class KnowledgeDocument(BaseModel):
     content: str
     create_at: int
     update_at: int
+    dedup_key: Optional[str] = None
 
 
 class KnowledgeDocumentCreate(BaseModel):

@@ -2,6 +2,7 @@ import uuid
 import math
 import io
 import json
+import hashlib
 import zipfile
 from datetime import datetime
 from typing import Optional, List, Dict, Any
@@ -35,6 +36,7 @@ from dao.kb_dao import (
     delete_doc,
     list_docs,
     get_doc,
+    get_doc_by_dedup_key,
     upsert_doc_embeddings,
     list_doc_embeddings,
     search_doc_embeddings_by_vector,
@@ -246,25 +248,79 @@ def qa_service(owner_uuid: str, kb_uuid: str, question: str, top_k: int = 3) -> 
     return KnowledgeQAReply(answer=answer, context=context_texts)
 
 
+_QUESTION_TRAILING_PUNCT = "?!.,;:?！。，；：、"
+
+
+def _normalize_question(question: str) -> str:
+    """
+    Loose normalization for chat Q&A dedup:
+    - lowercase
+    - collapse all whitespace (including CJK full-width spaces) to a single space
+    - strip leading/trailing whitespace and trailing sentence punctuation
+    """
+    if not question:
+        return ""
+    text = question.lower()
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text.rstrip(_QUESTION_TRAILING_PUNCT).strip()
+    return text
+
+
+def _chat_qa_dedup_key(question: str) -> str:
+    """
+    Deterministic dedup key for a chat-saved Q&A document.
+    Scoped per-KB at query time (see kb_uuid filter in get_doc_by_dedup_key).
+    """
+    normalized = _normalize_question(question)
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return f"qa:{digest}"
+
+
 def save_qa_to_kb(kb_uuid: str, question: str, answer: str) -> None:
     """
-    write current Q&A into kb, and generate vector for the answer
-    """
-    doc = KnowledgeDocument(
-        uuid=str(uuid.uuid4()),
-        kb_uuid=kb_uuid,
-        title=question[:50],
-        content=f"Q: {question}\n\nA: {answer}",
-        create_at=_now_ms(),
-        update_at=_now_ms(),
-    )
-    create_doc(doc.dict())
+    Write current Q&A into kb and generate vector for the answer.
 
-    # only generate embedding for the answer text
+    Dedup behavior (per-KB, normalized exact-text match on the question):
+    - If a Q&A doc with the same normalized question already exists in this KB,
+      overwrite its content + update_at and replace the embedding (latest answer wins).
+    - Otherwise create a new doc.
+    Pure user-uploaded docs (no dedup_key) are unaffected.
+    """
+    dedup_key = _chat_qa_dedup_key(question)
+    new_content = f"Q: {question}\n\nA: {answer}"
+    new_title = question[:50]
+
+    existing = get_doc_by_dedup_key(kb_uuid, dedup_key)
+    if existing:
+        doc_uuid = existing["uuid"]
+        update_doc(
+            doc_uuid,
+            {
+                "title": new_title,
+                "content": new_content,
+                "update_at": _now_ms(),
+            },
+        )
+    else:
+        doc_uuid = str(uuid.uuid4())
+        doc = KnowledgeDocument(
+            uuid=doc_uuid,
+            kb_uuid=kb_uuid,
+            title=new_title,
+            content=new_content,
+            create_at=_now_ms(),
+            update_at=_now_ms(),
+            dedup_key=dedup_key,
+        )
+        create_doc(doc.dict())
+
+    # only generate embedding for the answer text;
+    # upsert_doc_embeddings already deletes prior vectors for this doc_uuid,
+    # so this works for both fresh docs and overwritten ones.
     embedding = create_embeddings(answer)
     upsert_doc_embeddings(
         kb_uuid,
-        doc.uuid,
+        doc_uuid,
         [
             {
                 "uuid": str(uuid.uuid4()),
