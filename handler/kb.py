@@ -195,3 +195,47 @@ async def fulltext_search(
     return {"code": 200, "data": result}
 
 
+# ==== chunking debug ====
+
+
+class ChunkPreviewRequest(BaseModel):
+    """Either `text` or `doc_uuid` is required; both can be paired with
+    `max_tokens` / `overlap` overrides for "what if" experimentation.
+    """
+
+    text: str | None = None
+    doc_uuid: str | None = None
+    title: str | None = None
+    max_tokens: int | None = None
+    overlap: int | None = None
+
+
+@router.post("/kb/chunks/preview", summary="dry-run chunker on text or stored doc")
+async def preview_chunks(
+    req: ChunkPreviewRequest,
+    current_user: UserClaim = Depends(get_current_user),
+) -> Dict[str, Any]:
+    if not req.text and not req.doc_uuid:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": 400, "msg": "provide `text` or `doc_uuid`"},
+        )
+    try:
+        report = kb_service.preview_chunks_service(
+            current_user.uuid,
+            text=req.text,
+            doc_uuid=req.doc_uuid,
+            title=req.title,
+            max_tokens=req.max_tokens,
+            overlap=req.overlap,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": 400, "msg": str(exc)})
+    if report is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": 404, "msg": "doc not found or not owned"},
+        )
+    return {"code": 200, "data": report}
+
+

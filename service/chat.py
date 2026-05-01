@@ -1,4 +1,6 @@
 import json
+import logging
+import threading
 import uuid
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Iterator, Tuple
@@ -24,9 +26,28 @@ from service.kb import save_qa_to_kb, get_owned_kb, _retrieve_context_chunks
 from service.openai_service import chat_completion, stream_chat_completion
 
 
+logger = logging.getLogger(__name__)
+
+
 # Sources that count as "auto-saved Q&A" and can be excluded from RAG when the
 # user opts to keep prior chat answers from contaminating future answers.
 QA_SOURCE_TAGS: List[str] = ["qa"]
+
+
+def _save_qa_async(kb_uuid: str, question: str, answer: str) -> None:
+    """Best-effort, non-blocking Q&A write-back.
+
+    Embedding + ES writes happen on a daemon thread so they don't delay the
+    SSE stream close. Failures are logged and swallowed - chat UX must never
+    fail because the KB write-back failed.
+    """
+    def _run() -> None:
+        try:
+            save_qa_to_kb(kb_uuid, question, answer)
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("QA write-back failed (kb_uuid=%s)", kb_uuid)
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 DEFAULT_CHAT_TITLE = "Untitled chat"
@@ -238,6 +259,9 @@ def _chunks_to_context_items(kb_chunks: List[Dict[str, Any]]) -> List[ContextIte
                 chunk=item.get("chunk", ""),
                 source=item.get("source"),
                 score=item.get("score"),
+                doc_title=item.get("doc_title"),
+                chunk_idx=item.get("chunk_idx"),
+                total_chunks=item.get("total_chunks"),
             )
         )
     return items
@@ -267,9 +291,8 @@ def _generate_and_store_reply(chat_obj: Chat, question: str) -> ChatReply:
     )
     append_message(assistant_msg.dict())
 
-    if chat_obj.kb_uuid:
-        if get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
-            save_qa_to_kb(chat_obj.kb_uuid, question, answer)
+    if chat_obj.kb_uuid and get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
+        _save_qa_async(chat_obj.kb_uuid, question, answer)
 
     context_items = _chunks_to_context_items(kb_chunks)
     context_texts = [item.chunk for item in context_items]
@@ -314,7 +337,7 @@ def stream_reply_generator(
         )
         append_message(assistant_msg.dict())
         if chat_obj.kb_uuid and get_owned_kb(chat_obj.kb_uuid, chat_obj.user_uuid):
-            save_qa_to_kb(chat_obj.kb_uuid, question, buffer)
+            _save_qa_async(chat_obj.kb_uuid, question, buffer)
 
 
 def _build_completion_messages(

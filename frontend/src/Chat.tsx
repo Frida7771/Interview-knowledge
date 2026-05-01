@@ -6,6 +6,9 @@ type ContextItem = {
   chunk: string;
   source?: string | null;
   score?: number | null;
+  doc_title?: string | null;
+  chunk_idx?: number | null;
+  total_chunks?: number | null;
 };
 
 type ChatMessage = {
@@ -390,6 +393,10 @@ const ChatPage = ({
           chunk: typeof it?.chunk === "string" ? it.chunk : "",
           source: it?.source ?? null,
           score: typeof it?.score === "number" ? it.score : null,
+          doc_title: typeof it?.doc_title === "string" ? it.doc_title : null,
+          chunk_idx: typeof it?.chunk_idx === "number" ? it.chunk_idx : null,
+          total_chunks:
+            typeof it?.total_chunks === "number" ? it.total_chunks : null,
         }));
         setMessages((prev) =>
           prev.map((msg) =>
@@ -690,6 +697,16 @@ const ChatPage = ({
                               >
                                 {sourceLabel(item.source)}
                               </span>
+                              {item.doc_title && (
+                                <span style={styles.contextScore}>
+                                  {item.doc_title}
+                                  {typeof item.chunk_idx === "number" &&
+                                  typeof item.total_chunks === "number" &&
+                                  item.total_chunks > 0
+                                    ? ` · ${item.chunk_idx + 1}/${item.total_chunks}`
+                                    : ""}
+                                </span>
+                              )}
                               {typeof item.score === "number" && (
                                 <span style={styles.contextScore}>
                                   score {item.score.toFixed(2)}

@@ -1,3 +1,4 @@
+import os
 import uuid
 import math
 import io
@@ -52,6 +53,34 @@ from models.kb import (
     KnowledgeQAReply,
 )
 from service.openai_service import chat_completion, create_embeddings
+from service.chunker import (
+    Chunk,
+    analyze_chunks,
+    chunk_document,
+    count_tokens,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_OVERLAP,
+    using_tiktoken,
+)
+
+
+# ---- chunking config ----
+# Override at deploy time without touching code:
+#   KB_CHUNK_MAX_TOKENS=400
+#   KB_CHUNK_OVERLAP=60
+#   KB_CHUNK_REWRITE=1   # opt-in HyDE-style rewrite for "important" chunks
+KB_CHUNK_MAX_TOKENS = int(os.getenv("KB_CHUNK_MAX_TOKENS", str(DEFAULT_MAX_TOKENS)))
+KB_CHUNK_OVERLAP = int(os.getenv("KB_CHUNK_OVERLAP", str(DEFAULT_OVERLAP)))
+KB_CHUNK_REWRITE_ENABLED = os.getenv("KB_CHUNK_REWRITE", "0") == "1"
+# Heuristic threshold for "important content worth rewriting" - only consider
+# chunks at least this many tokens long. Tweak alongside KB_CHUNK_REWRITE.
+KB_CHUNK_REWRITE_MIN_TOKENS = int(os.getenv("KB_CHUNK_REWRITE_MIN_TOKENS", "200"))
+
+if not using_tiktoken():
+    print(
+        "[WARN] tiktoken not installed - chunking is using a char-based token "
+        "estimate. Install tiktoken (see requirements.txt) for accurate budgeting."
+    )
 
 
 def _now_ms() -> int:
@@ -197,39 +226,69 @@ def list_docs_service(owner_uuid: str, kb_uuid: str, page: int, size: int) -> Di
     return list_docs(kb_uuid, page, size)
 
 
-def _chunk_text(content: str, max_chars: int = 400) -> List[str]:
+def _should_rewrite_chunk(chunk: Chunk, doc: KnowledgeDocument) -> bool:
+    """Heuristic for the optional HyDE-style chunk rewrite.
+
+    Currently: only chunks past `KB_CHUNK_REWRITE_MIN_TOKENS` and only for
+    user-uploaded docs (not auto-saved Q&A, where the answer is already
+    well-formed). Adjust freely - this is a placeholder for "important content
+    worth a second LLM pass".
     """
-    currently kb is mainly used for ES query, not fed to OpenAI.
-    keep a simple chunking function for future extension.
+    if (doc.source or "upload") != "upload":
+        return False
+    return chunk.token_count >= KB_CHUNK_REWRITE_MIN_TOKENS
+
+
+def _rewrite_chunk_for_retrieval(doc_title: str, chunk_text: str) -> str:
+    """Ask the LLM to restate the chunk as a self-contained passage.
+
+    The rewritten text is used ONLY as the embedding input - the original chunk
+    is still what we store and surface back to the user. This is the cheap
+    HyDE-style trick: embed a denser, query-shaped form of the content while
+    keeping the original around for citation.
     """
-    content = content.strip()
-    if not content:
-        return []
-    chunks: List[str] = []
-    start = 0
-    while start < len(content):
-        end = min(start + max_chars, len(content))
-        chunks.append(content[start:end])
-        start = end
-    return chunks
+    prompt = (
+        "Rewrite the following passage as a self-contained, retrieval-friendly "
+        "paragraph that preserves all key facts and entities. Keep it concise. "
+        f"Document title: {doc_title}\n\nPassage:\n{chunk_text}"
+    )
+    return chat_completion([{"role": "user", "content": prompt}])
 
 
 def _generate_and_store_embeddings_for_doc(doc: KnowledgeDocument) -> None:
-    chunks = _chunk_text(doc.content)
+    chunks = chunk_document(
+        doc.content,
+        max_tokens=KB_CHUNK_MAX_TOKENS,
+        overlap=KB_CHUNK_OVERLAP,
+    )
     if not chunks:
         return
 
+    total_chunks = len(chunks)
     vectors: List[Dict[str, Any]] = []
-    for chunk in chunks:
-        embedding = create_embeddings(chunk)
+    for ch in chunks:
+        embed_input = ch.text
+        if KB_CHUNK_REWRITE_ENABLED and _should_rewrite_chunk(ch, doc):
+            try:
+                embed_input = _rewrite_chunk_for_retrieval(doc.title, ch.text)
+            except Exception as exc:  # pylint: disable=broad-except
+                print(f"[WARN] chunk rewrite failed, embedding raw text: {exc}")
+
+        embedding = create_embeddings(embed_input)
         vectors.append(
             {
                 "uuid": str(uuid.uuid4()),
-                "chunk": chunk,
+                "chunk": ch.text,
                 "embedding": embedding,
                 "create_at": _now_ms(),
+                "chunk_idx": ch.chunk_idx,
+                "total_chunks": total_chunks,
+                "para_idx": ch.para_idx,
+                "token_count": ch.token_count,
+                "doc_title": doc.title,
             }
         )
+
     upsert_doc_embeddings(
         doc.kb_uuid,
         doc.uuid,
@@ -321,23 +380,36 @@ def save_qa_to_kb(kb_uuid: str, question: str, answer: str) -> None:
         )
         create_doc(doc.dict())
 
-    # only generate embedding for the answer text;
-    # upsert_doc_embeddings already deletes prior vectors for this doc_uuid,
-    # so this works for both fresh docs and overwritten ones.
-    embedding = create_embeddings(answer)
-    upsert_doc_embeddings(
-        kb_uuid,
-        doc_uuid,
-        [
+    # Run the answer through the same chunker as uploaded docs so retrieval
+    # quality matches across sources. upsert_doc_embeddings always deletes
+    # prior vectors for this doc_uuid, so this works for both fresh and
+    # overwritten Q&A docs.
+    chunks = chunk_document(
+        answer,
+        max_tokens=KB_CHUNK_MAX_TOKENS,
+        overlap=KB_CHUNK_OVERLAP,
+    )
+    if not chunks:
+        return
+
+    total_chunks = len(chunks)
+    payload: List[Dict[str, Any]] = []
+    for ch in chunks:
+        payload.append(
             {
                 "uuid": str(uuid.uuid4()),
-                "chunk": answer,
-                "embedding": embedding,
+                "chunk": ch.text,
+                "embedding": create_embeddings(ch.text),
                 "create_at": _now_ms(),
+                "chunk_idx": ch.chunk_idx,
+                "total_chunks": total_chunks,
+                "para_idx": ch.para_idx,
+                "token_count": ch.token_count,
+                "doc_title": new_title,
             }
-        ],
-        source="qa",
-    )
+        )
+
+    upsert_doc_embeddings(kb_uuid, doc_uuid, payload, source="qa")
 
 
 def semantic_search_service(owner_uuid: str, kb_uuid: str, query: str, top_k: int = 5) -> Optional[List[Dict[str, Any]]]:
@@ -389,6 +461,50 @@ def fulltext_search_service(
     if not _get_owned_kb(kb_uuid, owner_uuid):
         return None
     return search_docs_fulltext(kb_uuid, query, top_k)
+
+
+def preview_chunks_service(
+    owner_uuid: str,
+    *,
+    text: Optional[str] = None,
+    doc_uuid: Optional[str] = None,
+    title: Optional[str] = None,
+    max_tokens: Optional[int] = None,
+    overlap: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Debug-only: dry-run the chunker on either ad-hoc text or an already-stored
+    doc, and return the diagnostic report. Does NOT touch ES embeddings.
+
+    - If `doc_uuid` is provided, the doc must belong to a KB the user owns.
+    - Otherwise `text` is chunked as-is.
+    - `max_tokens` / `overlap` default to the deployed chunker config.
+
+    Returns None when the requested doc isn't visible to the caller; raises
+    ValueError when neither text nor doc is provided.
+    """
+    resolved_text = text
+    resolved_title: Optional[str] = title
+
+    if doc_uuid:
+        doc_data = get_doc(doc_uuid)
+        if not doc_data:
+            return None
+        if not _get_owned_kb(doc_data.get("kb_uuid", ""), owner_uuid):
+            return None
+        resolved_text = doc_data.get("content", "")
+        resolved_title = resolved_title or doc_data.get("title")
+    elif resolved_text is None:
+        raise ValueError("preview_chunks requires either `text` or `doc_uuid`")
+
+    report = analyze_chunks(
+        resolved_text or "",
+        max_tokens=max_tokens if max_tokens is not None else KB_CHUNK_MAX_TOKENS,
+        overlap=overlap if overlap is not None else KB_CHUNK_OVERLAP,
+    )
+    report["doc_title"] = resolved_title
+    report["doc_uuid"] = doc_uuid
+    return report
 
 
 def import_kb_file_service(

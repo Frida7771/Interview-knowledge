@@ -59,29 +59,37 @@ def _ensure_indices(client: Elasticsearch) -> None:
             pass
 
     # vector index (store embeddings for server-side similarity)
+    embed_properties = {
+        "uuid": {"type": "keyword"},
+        "kb_uuid": {"type": "keyword"},
+        "doc_uuid": {"type": "keyword"},
+        "chunk": {"type": "text"},
+        "embedding": {
+            "type": "dense_vector",
+            "dims": 1536,
+        },
+        "create_at": {"type": "long"},
+        "source": {"type": "keyword"},
+        # chunk metadata (added when smart chunking landed)
+        "chunk_idx": {"type": "integer"},
+        "total_chunks": {"type": "integer"},
+        "para_idx": {"type": "integer"},
+        "token_count": {"type": "integer"},
+        "doc_title": {
+            "type": "text",
+            "fields": {"keyword": {"type": "keyword"}},
+        },
+    }
     if not client.indices.exists(index=KB_DOC_EMBED_INDEX):
         client.indices.create(
             index=KB_DOC_EMBED_INDEX,
-            mappings={
-                "properties": {
-                    "uuid": {"type": "keyword"},
-                    "kb_uuid": {"type": "keyword"},
-                    "doc_uuid": {"type": "keyword"},
-                    "chunk": {"type": "text"},
-                    "embedding": {
-                        "type": "dense_vector",
-                        "dims": 1536,
-                    },
-                    "create_at": {"type": "long"},
-                    "source": {"type": "keyword"},
-                }
-            },
+            mappings={"properties": embed_properties},
         )
     else:
         try:
             client.indices.put_mapping(
                 index=KB_DOC_EMBED_INDEX,
-                body={"properties": {"source": {"type": "keyword"}}},
+                body={"properties": embed_properties},
             )
         except Exception:  # pylint: disable=broad-except
             pass
@@ -287,6 +295,14 @@ def upsert_doc_embeddings(
     )
     items = list(chunks_with_embeddings)
     last_idx = len(items) - 1
+    # optional metadata fields written through 1:1 when present on the chunk
+    optional_fields = (
+        "chunk_idx",
+        "total_chunks",
+        "para_idx",
+        "token_count",
+        "doc_title",
+    )
     for i, item in enumerate(items):
         body = {
             "uuid": item["uuid"],
@@ -298,6 +314,9 @@ def upsert_doc_embeddings(
         }
         if source is not None:
             body["source"] = source
+        for field in optional_fields:
+            if field in item and item[field] is not None:
+                body[field] = item[field]
         # only wait_for on the final write to keep batch writes fast while
         # still guaranteeing the next vector search sees the new chunks.
         refresh = "wait_for" if i == last_idx else False

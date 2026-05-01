@@ -48,6 +48,11 @@ class ContextItem(BaseModel):
     chunk: str
     source: Optional[str] = None  # "upload" | "qa" | None (legacy/unknown)
     score: Optional[float] = None
+    # chunk-level provenance (populated when the source doc was ingested with
+    # smart chunking; legacy embeddings leave these as None)
+    doc_title: Optional[str] = None
+    chunk_idx: Optional[int] = None
+    total_chunks: Optional[int] = None
 
 
 class ChatReply(BaseModel):
